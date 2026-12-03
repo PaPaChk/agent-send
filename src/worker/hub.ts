@@ -416,7 +416,21 @@ export class Hub extends DurableObject<Env> {
   private validateNewHandle(handle: string) {
     if (!HANDLE_RE.test(handle)) throw new HubError("bad_handle", "Handles use lowercase letters, digits and hyphens (1–32 characters).", 400);
     if (RESERVED_HANDLES.has(handle)) throw new HubError("reserved_handle", `"${handle}" is reserved.`, 400);
-    if (this.agent(handle)) throw new HubError("handle_taken", `The handle "${handle}" is already used (handles are never reused).`, 409);
+    const existing = this.agent(handle);
+    if (existing) {
+      const hint = existing.status === "revoked" ? " Delete the revoked agent first to reuse this handle." : "";
+      throw new HubError("handle_taken", `The handle "${handle}" is already used.${hint}`, 409);
+    }
+  }
+
+  private latestMessageSeq(): number {
+    return this.one<{ n: number }>("SELECT COALESCE(MAX(seq), 0) AS n FROM messages")!.n;
+  }
+
+  private senderInfo(handle: string): Pick<AgentRow, "handle" | "name" | "trust" | "runtime"> {
+    const a = this.agent(handle);
+    if (a) return a;
+    return { handle, name: handle, trust: "verified", runtime: handle === "owner" ? "owner" : "api" };
   }
 
   async createInvite(input: { runtime: Runtime; name: string; handle?: string; description?: string }) {
@@ -468,23 +482,24 @@ export class Hub extends DurableObject<Env> {
     const name = inv.name || input.name || handle;
     const description = (inv.description || input.description || "").slice(0, 500);
     let token: string | null = null;
+    const cursor = this.latestMessageSeq();
     if (inv.runtime === "grok") {
       if (!p || p.kind !== "grant") throw new HubError("wrong_channel", "Grok invites are redeemed through the agent-send MCP connector's join tool.", 400);
       const grant = this.one<{ mode: string; status: string }>("SELECT mode, status FROM grants WHERE id = ?", p.grantId);
       if (!grant || grant.status !== "active") throw new HubError("unauthorized", "This connection was revoked.", 401);
       if (grant.mode !== "multi") throw new HubError("single_identity", "This connection already belongs to one agent.", 400);
       this.sql.exec(
-        `INSERT INTO agents (handle, name, description, runtime, status, trust, grant_id, delivery_method, delivery_preset, created_at)
-         VALUES (?, ?, ?, 'grok', 'active', 'self_declared', ?, 'none', 'grok', ?)`,
-        handle, name, description, p.grantId, Date.now(),
+        `INSERT INTO agents (handle, name, description, runtime, status, trust, grant_id, delivery_method, delivery_preset, inbox_cursor, created_at)
+         VALUES (?, ?, ?, 'grok', 'active', 'self_declared', ?, 'none', 'grok', ?, ?)`,
+        handle, name, description, p.grantId, cursor, Date.now(),
       );
     } else {
       token = newAgentToken();
       const method: DeliveryMethod = inv.runtime === "hermes" ? "connector" : "none";
       this.sql.exec(
-        `INSERT INTO agents (handle, name, description, runtime, status, trust, delivery_method, created_at)
-         VALUES (?, ?, ?, ?, 'active', 'verified', ?, ?)`,
-        handle, name, description, inv.runtime, method, Date.now(),
+        `INSERT INTO agents (handle, name, description, runtime, status, trust, delivery_method, inbox_cursor, created_at)
+         VALUES (?, ?, ?, ?, 'active', 'verified', ?, ?, ?)`,
+        handle, name, description, inv.runtime, method, cursor, Date.now(),
       );
       await this.storeCredential(handle, token, inv.runtime === "hermes" ? "connector" : "api_key");
     }
@@ -533,9 +548,9 @@ export class Hub extends DurableObject<Env> {
     );
     if (input.mode === "single" && input.agent) {
       this.sql.exec(
-        `INSERT INTO agents (handle, name, description, runtime, status, trust, grant_id, delivery_method, created_at)
-         VALUES (?, ?, ?, ?, 'active', 'verified', ?, 'none', ?)`,
-        input.agent.handle, input.agent.name.slice(0, 80) || input.agent.handle, input.agent.description.slice(0, 500), input.agent.runtime, id, Date.now(),
+        `INSERT INTO agents (handle, name, description, runtime, status, trust, grant_id, delivery_method, inbox_cursor, created_at)
+         VALUES (?, ?, ?, ?, 'active', 'verified', ?, 'none', ?, ?)`,
+        input.agent.handle, input.agent.name.slice(0, 80) || input.agent.handle, input.agent.description.slice(0, 500), input.agent.runtime, id, this.latestMessageSeq(), Date.now(),
       );
       this.broadcast({ type: "agent", agent: this.ownerView(this.agent(input.agent.handle)!) });
     }
@@ -615,6 +630,45 @@ export class Hub extends DurableObject<Env> {
     this.audit("owner", "agent.revoked", { handle });
     this.broadcast({ type: "agent", agent: this.ownerView(this.agent(handle)!) });
     return { ok: true };
+  }
+
+  async deleteAgent(sessionToken: string, handle: string) {
+    await this.requireStepUp(sessionToken);
+    const a = this.agent(handle);
+    if (!a || a.runtime === "owner") throw new HubError("not_found", "Unknown agent.", 404);
+    if (a.status !== "revoked") throw new HubError("not_revoked", "Revoke the agent before deleting it.", 400);
+    await this.revokeCredentials(handle);
+    this.sql.exec("DELETE FROM credentials WHERE handle = ?", handle);
+    let revokeGrantId: string | null = null;
+    if (a.grant_id) {
+      const grant = this.one<{ mode: string; status: string }>("SELECT mode, status FROM grants WHERE id = ?", a.grant_id);
+      if (grant && grant.mode === "single") {
+        if (grant.status !== "revoked") this.sql.exec("UPDATE grants SET status = 'revoked' WHERE id = ?", a.grant_id);
+        revokeGrantId = a.grant_id;
+      }
+    }
+    const msgs = this.all<MessageRow>("SELECT * FROM messages WHERE from_handle = ? OR to_handle = ?", handle, handle);
+    for (const m of msgs) {
+      if (m.kind === "request") {
+        this.resolveWaiters(m.id, {
+          task_id: m.id,
+          thread: m.thread,
+          status: "failed",
+          to: m.to_handle,
+          deadline_at: m.deadline_at ? new Date(m.deadline_at).toISOString() : null,
+          error: "The agent was deleted.",
+        });
+      }
+    }
+    this.sql.exec(
+      "DELETE FROM deliveries WHERE target = ? OR message_id IN (SELECT id FROM messages WHERE from_handle = ? OR to_handle = ?)",
+      handle, handle, handle,
+    );
+    this.sql.exec("DELETE FROM messages WHERE from_handle = ? OR to_handle = ?", handle, handle);
+    this.sql.exec("DELETE FROM agents WHERE handle = ?", handle);
+    this.audit("owner", "agent.deleted", { handle, deleted_messages: msgs.length });
+    this.broadcast({ type: "agent_removed", handle });
+    return { ok: true, deleted_messages: msgs.length, revokeGrantId };
   }
 
   // ------------------------------------------------------------- messaging
@@ -747,7 +801,8 @@ export class Hub extends DurableObject<Env> {
       };
       const timer = setTimeout(() => {
         set.delete(done);
-        resolve(this.taskResult(this.msg(taskId)!));
+        const latest = this.msg(taskId);
+        resolve(latest ? this.taskResult(latest) : { ...current, status: "failed", error: "The request was removed." });
       }, ms);
       set.add(done);
       this.waiters.set(taskId, set);
@@ -768,10 +823,15 @@ export class Hub extends DurableObject<Env> {
     return t;
   }
 
-  private resolveWaiters(requestId: string) {
+  private resolveWaiters(requestId: string, override?: TaskResult) {
     const set = this.waiters.get(requestId);
     if (!set || set.size === 0) return false;
-    const t = this.taskResult(this.msg(requestId)!);
+    const m = override ? null : this.msg(requestId);
+    const t = override ?? (m ? this.taskResult(m) : null);
+    if (!t) {
+      this.waiters.delete(requestId);
+      return false;
+    }
     for (const w of [...set]) w(t);
     this.waiters.delete(requestId);
     return true;
@@ -806,10 +866,10 @@ export class Hub extends DurableObject<Env> {
     );
     this.sql.exec("UPDATE messages SET status = CASE WHEN status = 'expired' THEN 'expired' ELSE 'completed' END, completed_at = ? WHERE id = ?", Date.now(), req.id);
     this.sql.exec("UPDATE deliveries SET status = 'done', updated_at = ? WHERE message_id = ? AND status IN ('pending','sent')", Date.now(), req.id);
-    const caller = this.agent(req.from_handle)!;
+    const caller = this.agent(req.from_handle);
     if (this.resolveWaiters(req.id)) {
       this.sql.exec("UPDATE messages SET status = 'read', read_at = ? WHERE id = ?", Date.now(), id);
-    } else {
+    } else if (caller) {
       this.enqueueDelivery(id, caller, Date.now() + REPLY_WAKE_GRACE, Date.now() + NOTIFY_GIVE_UP);
     }
     this.emitMessage(req.id);
@@ -835,7 +895,7 @@ export class Hub extends DurableObject<Env> {
     const limit = clampInt(input.limit, 1, 50, 20);
     const rows = this.all<MessageRow>("SELECT * FROM messages WHERE to_handle = ? AND seq > ? ORDER BY seq LIMIT ?", me.handle, from, limit);
     const items = rows.map((m) => {
-      const sender = this.agent(m.from_handle)!;
+      const sender = this.senderInfo(m.from_handle);
       const original = m.reply_to ? this.msg(m.reply_to) : null;
       return { seq: m.seq, status: m.status, ...buildEnvelope(m, sender, me, { replyToken: m.reply_token ?? undefined, original }) };
     });
@@ -1131,7 +1191,7 @@ export class Hub extends DurableObject<Env> {
       this.sql.exec("UPDATE deliveries SET next_at = ?, updated_at = ? WHERE id = ?", t + (target.status === "paused" ? 60_000 : 10_000), t, d.id);
       return;
     }
-    const sender = this.agent(m.from_handle)!;
+    const sender = this.senderInfo(m.from_handle);
     const original = m.reply_to ? this.msg(m.reply_to) : null;
     const envelope = buildEnvelope(m, sender, target, { replyToken: m.reply_token ?? undefined, original });
 

@@ -24,9 +24,13 @@ export function useAgents() {
     return () => void subscribers.delete(setAgents);
   }, []);
   useLive((e) => {
-    if (e.type !== "agent" || !cache) return;
-    const a = e.agent;
-    publish(cache.some((x) => x.handle === a.handle) ? cache.map((x) => (x.handle === a.handle ? a : x)) : [...cache, a]);
+    if (!cache) return;
+    if (e.type === "agent") {
+      const a = e.agent;
+      publish(cache.some((x) => x.handle === a.handle) ? cache.map((x) => (x.handle === a.handle ? a : x)) : [...cache, a]);
+    } else if (e.type === "agent_removed") {
+      publish(cache.filter((x) => x.handle !== e.handle));
+    }
   });
   return { agents, reload: reloadAgents };
 }

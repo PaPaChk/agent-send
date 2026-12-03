@@ -184,6 +184,16 @@ export function buildApp() {
     return guard(() => hubStub(c.env).setDelivery(sess(c).token, c.req.param("handle"), body));
   });
   app.post("/api/owner/agents/:handle/revoke", (c) => guard(() => hubStub(c.env).revokeAgent(sess(c).token, c.req.param("handle"))));
+  app.delete("/api/owner/agents/:handle", (c) =>
+    guard(async () => {
+      const result = await hubStub(c.env).deleteAgent(sess(c).token, c.req.param("handle"));
+      if (result.revokeGrantId) {
+        const grants = await c.env.OAUTH_PROVIDER.listUserGrants("owner");
+        for (const g of grants.items) if (g.metadata?.grantId === result.revokeGrantId) await c.env.OAUTH_PROVIDER.revokeGrant(g.id, "owner");
+      }
+      return { ok: true, deleted_messages: result.deleted_messages };
+    }),
+  );
   app.post("/api/owner/agents/:handle/rotate", (c) => guard(() => hubStub(c.env).rotateCredential(sess(c).token, c.req.param("handle"))));
   app.post("/api/owner/agents/:handle/ping", (c) => guard(() => hubStub(c.env).ping(c.req.param("handle"))));
   app.get("/api/owner/agents/:handle/routine", (c) => guard(async () => ({ instruction: grokRoutineInstruction(c.req.param("handle")) })));

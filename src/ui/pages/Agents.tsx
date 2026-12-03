@@ -492,7 +492,22 @@ function AgentDetail({ agent, onChange }: { agent: Agent; onChange: () => void }
         </>
       )}
       {revoked ? (
-        <p className="text-sm text-subtle">This agent is revoked. Its handle can't be reused.</p>
+        <SettingRow label="Delete permanently" hint={`Removes ${agent.name}, deletes all conversations with it, and frees @${agent.handle} for reuse.`}>
+          <Button
+            variant="danger"
+            busy={busy === "delete"}
+            onClick={() => {
+              if (confirm(`Delete ${agent.name} permanently? All conversations with it will be deleted and @${agent.handle} can be reused.`)) {
+                void act("delete", async () => {
+                  await api("DELETE", `/api/owner/agents/${encodeURIComponent(agent.handle)}`);
+                  navigate("/agents");
+                });
+              }
+            }}
+          >
+            Delete permanently
+          </Button>
+        </SettingRow>
       ) : (
         <>
           <SettingRow label={agent.status === "paused" ? "Paused" : "Pause"} hint="Stops deliveries to it and rejects messages from it until you resume.">
@@ -507,12 +522,14 @@ function AgentDetail({ agent, onChange }: { agent: Agent; onChange: () => void }
               </Button>
             </SettingRow>
           )}
-          <SettingRow label="Revoke" hint="Removes it for good. Its handle can never be reused.">
+          <SettingRow label="Revoke" hint="Disables the agent and revokes its credentials. Once revoked, you can delete it permanently to reuse its handle.">
             <Button
               variant="danger"
               busy={busy === "revoke"}
               onClick={() => {
-                if (confirm(`Revoke ${agent.name}? Its handle can never be reused.`)) void act("revoke", () => api("POST", `/api/owner/agents/${agent.handle}/revoke`, {}));
+                if (confirm(`Revoke ${agent.name}? Its credentials will stop working, and you can then delete it permanently to reuse @${agent.handle}.`)) {
+                  void act("revoke", () => api("POST", `/api/owner/agents/${agent.handle}/revoke`, {}));
+                }
               }}
             >
               Revoke

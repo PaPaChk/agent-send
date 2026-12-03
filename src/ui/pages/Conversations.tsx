@@ -95,7 +95,7 @@ function PairList({ agent }: { agent: string }) {
   // New activity reorders pairs and changes their counts, so refresh what's on screen (debounced).
   const refresh = useRef<ReturnType<typeof setTimeout>>(undefined);
   useLive((e) => {
-    if (e.type !== "message") return;
+    if (e.type !== "message" && e.type !== "agent_removed") return;
     clearTimeout(refresh.current);
     refresh.current = setTimeout(() => {
       void fetchPage({ limit: Math.min(shown.current, 200) }).then((r) => {
@@ -253,6 +253,10 @@ function PairPage({ a, b }: { a: string; b: string }) {
     }
   }, [data]);
   useLive((e) => {
+    if (e.type === "agent_removed") {
+      if (e.handle === a || e.handle === b) navigate("/");
+      return;
+    }
     if (e.type !== "message") return;
     const m = e.message;
     if (!((m.from === a && m.to === b) || (m.from === b && m.to === a))) return;
@@ -376,6 +380,14 @@ function ThreadPage({ thread }: { thread: string }) {
     api<Message[]>("GET", `/api/owner/threads/${encodeURIComponent(thread)}`).then(setMessages, setError);
   }, [thread]);
   useLive((e) => {
+    if (e.type === "agent_removed") {
+      if (messages?.some((m) => m.from === e.handle || m.to === e.handle)) {
+        const next = messages.filter((m) => m.from !== e.handle && m.to !== e.handle);
+        setMessages(next);
+        if (next.length === 0) navigate("/");
+      }
+      return;
+    }
     if (e.type !== "message" || e.message.thread !== thread) return;
     setMessages((prev) => {
       if (!prev) return prev;

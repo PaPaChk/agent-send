@@ -147,5 +147,6 @@ export interface Settings {
 export type LiveEvent =
   | { type: "message"; message: Message }
   | { type: "agent"; agent: Agent }
+  | { type: "agent_removed"; handle: string }
   | { type: "settings" }
   | { type: "invite"; invite: unknown };

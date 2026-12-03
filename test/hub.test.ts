@@ -160,13 +160,57 @@ describe("hub messaging", () => {
     expect(await errorOf(h.send(a.p, undefined, { to: "bravo", message: "x".repeat(33 * 1024) }))).toMatch(/too_large/);
   });
 
-  it("invites are single use and handles are never reused", async () => {
+  it("invites are single use and handles cannot be reused while taken", async () => {
     const h = hub();
     const { code } = await h.createInvite({ runtime: "api", name: "Alpha" });
     await h.join(null, { invite: code });
     expect(await errorOf(h.join(null, { invite: code }))).toMatch(/bad_invite/);
     expect(await errorOf(h.createInvite({ runtime: "api", name: "Alpha again", handle: "alpha" }))).toMatch(/handle_taken/);
     expect(await errorOf(h.createInvite({ runtime: "api", name: "x", handle: "owner" }))).toMatch(/reserved_handle/);
+  });
+
+  it("revoked agents can be deleted along with their conversations and their handles reused", async () => {
+    const h = hub();
+    const alpha = await apiAgent(h, "Alpha");
+    const beta = await apiAgent(h, "Beta");
+
+    await h.ownerSend({ to: "alpha", message: "hello alpha" });
+    await h.send(alpha.p, undefined, { to: "beta", message: "hello beta" });
+    const betaInbox = await h.inbox(beta.p, undefined, {});
+    const fromAlpha = betaInbox.messages.find((m) => m.message === "hello beta")!;
+    await h.reply(beta.p, undefined, { request_id: fromAlpha.request_id!, reply_token: fromAlpha.reply_token!, result: "hi alpha" });
+    await h.ownerSend({ to: "beta", message: "keep me" });
+
+    const { token } = await h.devSession();
+    expect(await errorOf(h.deleteAgent(token, "alpha"))).toMatch(/not_revoked/);
+    expect(await errorOf(h.deleteAgent(token, "owner"))).toMatch(/not_found/);
+
+    await h.revokeAgent(token, "alpha");
+    expect(await errorOf(h.createInvite({ runtime: "api", name: "Alpha", handle: "alpha" }))).toMatch(/handle_taken/);
+
+    const deleted = await h.deleteAgent(token, "alpha");
+    expect(deleted.ok).toBe(true);
+    expect(deleted.deleted_messages).toBe(3);
+
+    expect((await h.listAgentsForOwner()).map((a) => a.handle)).not.toContain("alpha");
+    expect((await h.listPairs()).pairs.map((p) => `${p.a}|${p.b}`)).toEqual(["beta|owner"]);
+    expect((await h.listThreads()).threads.map((t) => t.first.message)).toEqual(["keep me"]);
+
+    // Recreate @alpha and verify its inbox does not replay pre-deletion messages.
+    const alpha2 = await apiAgent(h, "Alpha");
+    expect(alpha2.handle).toBe("alpha");
+    expect((await h.inbox(alpha2.p, undefined, {})).messages).toHaveLength(0);
+    await h.ownerSend({ to: "alpha", message: "fresh" });
+    const alpha2Inbox = await h.inbox(alpha2.p, undefined, {});
+    expect(alpha2Inbox.messages.map((m) => m.message)).toEqual(["fresh"]);
+
+    // Deleting a revoked single-identity OAuth agent frees its handle and surfaces its grant id.
+    const { grantId } = await h.createGrant({ clientId: "c", clientName: "Claude", clientDomain: null, mode: "single", agent: { handle: "claude", name: "Claude", description: "", runtime: "mcp" } });
+    await h.revokeAgent(token, "claude");
+    const deletedGrantAgent = await h.deleteAgent(token, "claude");
+    expect(deletedGrantAgent.revokeGrantId).toBe(grantId);
+    const { grantId: grantId2 } = await h.createGrant({ clientId: "c", clientName: "Claude", clientDomain: null, mode: "single", agent: { handle: "claude", name: "Claude 2", description: "", runtime: "mcp" } });
+    expect(grantId2).not.toBe(grantId);
   });
 
   it("multi-identity grants require `as` and only accept bots that joined through them", async () => {
