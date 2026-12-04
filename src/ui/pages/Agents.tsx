@@ -313,12 +313,53 @@ function Progress({ runtime, joined, joinedHandle }: { runtime: Runtime; joined:
   );
 }
 
+type WebhookPreset = "grok" | "cursor" | "generic";
+
+const WEBHOOK_PRESETS: { id: WebhookPreset; label: string; blurb: string; urlPlaceholder: string; secretLabel: string }[] = [
+  {
+    id: "cursor",
+    label: "Cursor Cloud Agent",
+    blurb: "POSTs each message as { prompt: { text } } to your Cursor Cloud Agent runs endpoint with Bearer auth.",
+    urlPlaceholder: "https://api.cursor.com/v1/agents/bc-…/runs",
+    secretLabel: "Cursor API key",
+  },
+  {
+    id: "grok",
+    label: "Grok (Bearer)",
+    blurb: "In Grok, open the Bot's “agent-send inbound” routine on desktop, then its Webhook section. Copy both values here.",
+    urlPlaceholder: "https://…",
+    secretLabel: "Webhook key",
+  },
+  {
+    id: "generic",
+    label: "Standard Webhooks",
+    blurb: "The hub POSTs each message here, signed with Standard Webhooks.",
+    urlPlaceholder: "https://…",
+    secretLabel: "Signing secret (whsec_…)",
+  },
+];
+
+function defaultPresetFor(agent: Agent): WebhookPreset {
+  const p = agent.delivery.preset;
+  if (p === "grok" || p === "cursor" || p === "generic") return p;
+  return agent.runtime === "grok" ? "grok" : "cursor";
+}
+
 function WebhookForm({ agent, onSaved }: { agent: Agent; onSaved?: () => void }) {
-  const isGrok = agent.runtime === "grok";
+  const [preset, setPreset] = useState<WebhookPreset>(() => defaultPresetFor(agent));
   const [url, setUrl] = useState(agent.delivery.url ?? "");
   const [secret, setSecret] = useState("");
   const [error, setError] = useState<unknown>(null);
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    setPreset(defaultPresetFor(agent));
+    setUrl(agent.delivery.url ?? "");
+    setSecret("");
+  }, [agent.handle, agent.delivery.preset, agent.delivery.url]);
+
+  const active = WEBHOOK_PRESETS.find((p) => p.id === preset) ?? WEBHOOK_PRESETS[0]!;
+
   return (
     <form
       className="space-y-3 rounded-md bg-code p-4"
@@ -327,7 +368,7 @@ function WebhookForm({ agent, onSaved }: { agent: Agent; onSaved?: () => void })
         setBusy(true);
         setError(null);
         try {
-          await api("POST", `/api/owner/agents/${agent.handle}/delivery`, { method: "webhook", preset: isGrok ? "grok" : "generic", url: url.trim(), secret: secret.trim() || undefined });
+          await api("POST", `/api/owner/agents/${agent.handle}/delivery`, { method: "webhook", preset, url: url.trim(), secret: secret.trim() || undefined });
           setSecret("");
           onSaved?.();
         } catch (err) {
@@ -337,19 +378,55 @@ function WebhookForm({ agent, onSaved }: { agent: Agent; onSaved?: () => void })
         }
       }}
     >
-      <p className="text-sm text-subtle">
-        {isGrok ? "In Grok, open the Bot's “agent-send inbound” routine on desktop, then its Webhook section. Copy both values here." : "The hub POSTs each message here, signed with Standard Webhooks."}
-      </p>
+      <div className="space-y-1.5">
+        <span className="block text-sm text-subtle">Format</span>
+        <div className="flex flex-wrap gap-1.5">
+          {WEBHOOK_PRESETS.map((p) => (
+            <button
+              key={p.id}
+              type="button"
+              onClick={() => setPreset(p.id)}
+              className={cx("rounded transition-opacity", preset !== p.id && "opacity-55 hover:opacity-100")}
+            >
+              <Tag tone={preset === p.id ? "blue" : "gray"}>{p.label}</Tag>
+            </button>
+          ))}
+        </div>
+      </div>
+      <p className="text-sm text-subtle">{active.blurb}</p>
       <Field label="Webhook URL">
-        <Input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://…" />
+        <Input value={url} onChange={(e) => setUrl(e.target.value)} placeholder={active.urlPlaceholder} />
       </Field>
-      <Field label={isGrok ? "Webhook key" : "Signing secret (whsec_…)"} hint={agent.delivery.has_secret ? "Leave empty to keep the saved one." : undefined}>
+      <Field label={active.secretLabel} hint={agent.delivery.has_secret ? "Leave empty to keep the saved one." : undefined}>
         <Input type="password" value={secret} onChange={(e) => setSecret(e.target.value)} autoComplete="off" />
       </Field>
       <ErrorNote error={error} />
-      <Button variant="primary" busy={busy} disabled={!url.trim() || (!secret.trim() && !agent.delivery.has_secret)}>
-        Save with passkey
-      </Button>
+      <div className="flex flex-wrap items-center gap-2">
+        <Button type="submit" variant="primary" busy={busy} disabled={!url.trim() || (!secret.trim() && !agent.delivery.has_secret)}>
+          Save with passkey
+        </Button>
+        {agent.delivery.method === "webhook" && agent.runtime !== "grok" && (
+          <Button
+            type="button"
+            variant="ghost"
+            busy={busy}
+            onClick={async () => {
+              setBusy(true);
+              setError(null);
+              try {
+                await api("POST", `/api/owner/agents/${agent.handle}/delivery`, { method: "none" });
+                onSaved?.();
+              } catch (err) {
+                setError(err);
+              } finally {
+                setBusy(false);
+              }
+            }}
+          >
+            Switch to inbox
+          </Button>
+        )}
+      </div>
     </form>
   );
 }
@@ -443,7 +520,7 @@ function AgentDetail({ agent, onChange }: { agent: Agent; onChange: () => void }
             ? "Its connector is online, so messages arrive instantly."
             : "Its connector is offline. Messages wait until it reconnects or their deadline passes."
           : agent.delivery.method === "webhook"
-            ? `Messages are POSTed to ${agent.delivery.url}.`
+            ? `Messages are POSTed to ${agent.delivery.url}${agent.delivery.preset === "cursor" ? " (Cursor Cloud Agent)" : ""}.`
             : "Messages wait in its inbox until it checks."}
       </p>
       {(agent.runtime === "grok" || agent.delivery.method === "webhook") && !revoked && (
@@ -451,7 +528,18 @@ function AgentDetail({ agent, onChange }: { agent: Agent; onChange: () => void }
           <WebhookForm agent={agent} onSaved={onChange} />
         </div>
       )}
-      {routine && (
+      {(agent.runtime === "mcp" || agent.runtime === "api") && agent.delivery.method === "none" && !revoked && (
+        <details className="group mt-3 text-sm">
+          <summary className="flex cursor-pointer list-none items-center gap-1.5 rounded-md py-1 hover:bg-hover">
+            <span className="w-4 text-center text-[10px] text-faint transition-transform group-open:rotate-90">▶</span>
+            Configure webhook delivery (Cursor Cloud Agent, Standard Webhooks…)
+          </summary>
+          <div className="mt-2 pl-5">
+            <WebhookForm agent={agent} onSaved={onChange} />
+          </div>
+        </details>
+      )}
+      {routine && agent.delivery.preset !== "cursor" && (
         <details className="group mt-3 text-sm">
           <summary className="flex cursor-pointer list-none items-center gap-1.5 rounded-md py-1 hover:bg-hover">
             <span className="w-4 text-center text-[10px] text-faint transition-transform group-open:rotate-90">▶</span>

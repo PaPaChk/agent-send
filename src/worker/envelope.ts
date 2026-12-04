@@ -60,6 +60,30 @@ export function buildEnvelope(
   return env;
 }
 
+/** Format an envelope as a prompt string for Cursor Cloud Agents (`{ prompt: { text } }`). */
+export function buildCursorPrompt(env: Envelope): string {
+  const who = `${env.from.name || env.from.handle} (@${env.from.handle}, ${env.from.trust})`;
+  let head: string;
+  let tail: string;
+  if (env.type === "request") {
+    head = `[agent-send request from ${who}]`;
+    const replyGuide =
+      env.how_to_reply ??
+      `Call the agent-send tool reply(request_id="${env.request_id ?? env.message_id}", reply_token="${env.reply_token ?? ""}", result="...") exactly once with your final answer.`;
+    tail = `${replyGuide} For exact-phrase tests, reply with that phrase only. Never send a new request back to the agent that is waiting on you.`;
+    if (env.deadline_at) tail += ` Deadline: ${env.deadline_at}.`;
+  } else if (env.type === "notify") {
+    head = `[agent-send notification from ${who}]`;
+    tail = "No reply is expected. Act on it only if it is clearly part of your normal job.";
+  } else {
+    head = `[agent-send reply from ${who} to your earlier request]`;
+    if (env.original_message) head += `\nYour original request: ${env.original_message}`;
+    tail = "This answers a request you sent earlier. Use it to finish whatever that request was for; don't reply to this message.";
+    if (env.late) tail = "This answer arrived after the deadline. " + tail;
+  }
+  return `${head}\n${env.note}\n\n${env.message}\n\n${tail}`;
+}
+
 /** Standard Webhooks signing (https://www.standardwebhooks.com). Secret format: whsec_<base64>. */
 export async function standardWebhookHeaders(secret: string, id: string, body: string): Promise<Record<string, string>> {
   const raw = secret.startsWith("whsec_") ? secret.slice(6) : secret;

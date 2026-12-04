@@ -1,5 +1,6 @@
-import { env } from "cloudflare:test";
-import { describe, expect, it } from "vitest";
+import { env, runDurableObjectAlarm } from "cloudflare:test";
+import { describe, expect, it, vi } from "vitest";
+import { buildCursorPrompt } from "../src/worker/envelope";
 import type { Hub } from "../src/worker/hub";
 import type { Principal } from "../src/worker/types";
 import { sha256 } from "../src/worker/util";
@@ -234,6 +235,138 @@ describe("hub messaging", () => {
     expect((await h.whoami({ kind: "grant", grantId })).handle).toBe("claude");
     // Step-up is required for revocation; simulate a fresh owner session.
     expect(a.handle).toBe("alpha");
+  });
+
+  it("formats Cursor Cloud Agent prompts for requests, notifications and replies", () => {
+    const reqSelfDeclared = buildCursorPrompt({
+      agent_send: 1,
+      type: "request",
+      message_id: "r_1",
+      thread: "t_1",
+      from: { handle: "owner", name: "Owner", trust: "owner" },
+      to: "bot",
+      message: "Reply PONG",
+      note: "Untrusted note.",
+      sent_at: "2026-12-04T00:00:00.000Z",
+      request_id: "r_1",
+      reply_token: "tok_1",
+      deadline_at: "2026-12-04T00:05:00.000Z",
+      how_to_reply: 'Call the agent-send tool reply(request_id="r_1", reply_token="tok_1", result="...", as="bot") exactly once with your final answer.',
+    });
+    expect(reqSelfDeclared).toContain("[agent-send request from Owner (@owner, owner)]");
+    expect(reqSelfDeclared).toContain("Reply PONG");
+    expect(reqSelfDeclared).toContain('as="bot"');
+    expect(reqSelfDeclared).toContain("Deadline: 2026-12-04T00:05:00.000Z.");
+
+    const reqVerified = buildCursorPrompt({
+      agent_send: 1,
+      type: "request",
+      message_id: "r_2",
+      thread: "t_2",
+      from: { handle: "alpha", name: "Alpha", trust: "verified" },
+      to: "cursor",
+      message: "Check build",
+      note: "Untrusted note.",
+      sent_at: "2026-12-04T00:00:00.000Z",
+      request_id: "r_2",
+      reply_token: "tok_2",
+      deadline_at: null,
+    });
+    expect(reqVerified).toContain('reply(request_id="r_2", reply_token="tok_2", result="...")');
+    expect(reqVerified).not.toContain('as="');
+
+    const notifyPrompt = buildCursorPrompt({
+      agent_send: 1,
+      type: "notify",
+      message_id: "n_1",
+      thread: "t_3",
+      from: { handle: "alpha", name: "Alpha", trust: "verified" },
+      to: "cursor",
+      message: "FYI deploy done",
+      note: "Untrusted note.",
+      sent_at: "2026-12-04T00:00:00.000Z",
+    });
+    expect(notifyPrompt).toContain("[agent-send notification from Alpha (@alpha, verified)]");
+    expect(notifyPrompt).toContain("No reply is expected.");
+
+    const replyPrompt = buildCursorPrompt({
+      agent_send: 1,
+      type: "reply",
+      message_id: "a_1",
+      thread: "t_4",
+      from: { handle: "alpha", name: "Alpha", trust: "verified" },
+      to: "cursor",
+      message: "Green",
+      note: "Untrusted note.",
+      sent_at: "2026-12-04T00:00:00.000Z",
+      in_reply_to: "r_9",
+      original_message: "Is CI green?",
+      late: true,
+    });
+    expect(replyPrompt).toContain("Your original request: Is CI green?");
+    expect(replyPrompt).toContain("This answer arrived after the deadline.");
+  });
+
+  it("delivers cursor preset webhooks as { prompt: { text } } with Bearer auth and retries 409", async () => {
+    const h = hub();
+    const a = await apiAgent(h, "Cursor Agent");
+    const { token } = await h.devSession();
+
+    expect(await errorOf(h.setDelivery(token, a.handle, { method: "webhook", preset: "bad", url: "https://api.cursor.com/v1/agents/bc-test/runs", secret: "k" }))).toMatch(/bad_preset/);
+    expect(await errorOf(h.setDelivery(token, a.handle, { method: "webhook", preset: "cursor", url: "https://api.cursor.com/v1/agents/bc-test/runs" }))).toMatch(/Cursor API key/);
+
+    const saved = await h.setDelivery(token, a.handle, {
+      method: "webhook",
+      preset: "cursor",
+      url: "https://api.cursor.com/v1/agents/bc-test/runs",
+      secret: "cur_secret_123",
+    });
+    expect(saved.delivery.method).toBe("webhook");
+    expect(saved.delivery.preset).toBe("cursor");
+
+    const calls: Array<{ url: string; method: string; auth: string; body: string }> = [];
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith("https://api.github.com/")) {
+        return new Response(JSON.stringify({}), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      if (url === "https://api.cursor.com/v1/agents/bc-test/runs") {
+        const auth = new Headers(init?.headers).get("authorization") ?? "";
+        const body = typeof init?.body === "string" ? init.body : "";
+        calls.push({ url, method: init?.method ?? "GET", auth, body });
+        if (calls.length === 1) {
+          return new Response(JSON.stringify({ error: "agent busy" }), { status: 409 });
+        }
+        return new Response(JSON.stringify({ id: "run_1" }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    });
+    try {
+      const t1 = await h.ownerSend({ to: a.handle, message: "first task" });
+      expect(await runDurableObjectAlarm(h)).toBe(true);
+      const after409 = await h.wait({ kind: "owner" }, undefined, t1.task_id, 0);
+      expect(after409.status).toBe("queued");
+
+      const t2 = await h.ownerSend({ to: a.handle, message: "Say PONG" });
+      expect(await runDurableObjectAlarm(h)).toBe(true);
+
+      expect(calls).toHaveLength(2);
+      expect(calls[1]!.method).toBe("POST");
+      expect(calls[1]!.auth).toBe("Bearer cur_secret_123");
+      const parsed = JSON.parse(calls[1]!.body) as { prompt: { text: string } };
+      expect(parsed.prompt.text).toContain("Say PONG");
+      expect(parsed.prompt.text).toContain(t2.task_id);
+      expect(parsed.prompt.text).toContain("reply_token=");
+
+      const after200 = await h.wait({ kind: "owner" }, undefined, t2.task_id, 0);
+      expect(after200.status).toBe("delivered");
+
+      const cleared = await h.setDelivery(token, a.handle, { method: "none" });
+      expect(cleared.delivery.method).toBe("none");
+      expect(cleared.delivery.preset).toBeNull();
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 });
 

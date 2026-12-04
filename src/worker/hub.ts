@@ -12,7 +12,7 @@ import {
   type AuthenticationResponseJSON,
   type RegistrationResponseJSON,
 } from "@simplewebauthn/server";
-import { buildEnvelope, newAgentToken, newInviteCode, standardWebhookHeaders } from "./envelope";
+import { buildCursorPrompt, buildEnvelope, newAgentToken, newInviteCode, standardWebhookHeaders } from "./envelope";
 import { DEFAULT_SETTINGS, MAX_MESSAGE_BYTES, MIGRATIONS, type Settings } from "./schema";
 import type {
   AgentRow,
@@ -603,18 +603,25 @@ export class Hub extends DurableObject<Env> {
     await this.requireStepUp(sessionToken);
     const a = this.agent(handle);
     if (!a || a.runtime === "owner") throw new HubError("not_found", "Unknown agent.", 404);
+    let savedPreset: string | null = null;
     if (input.method === "webhook") {
       if (!input.url || !isHttpsUrl(input.url)) throw new HubError("bad_url", "Webhook URLs must be https.", 400);
+      const preset = input.preset ?? (a.runtime === "grok" ? "grok" : "generic");
+      if (!["grok", "cursor", "generic"].includes(preset)) throw new HubError("bad_preset", "Unsupported webhook preset.", 400);
       const secret = input.secret?.trim() || a.delivery_secret;
-      if (!secret) throw new HubError("secret_required", input.preset === "grok" ? "Paste the routine's webhook key." : "A signing secret is required.", 400);
+      if (!secret) {
+        const msg = preset === "grok" ? "Paste the routine's webhook key." : preset === "cursor" ? "Paste your Cursor API key." : "A signing secret is required.";
+        throw new HubError("secret_required", msg, 400);
+      }
       this.sql.exec(
         "UPDATE agents SET delivery_method = 'webhook', delivery_preset = ?, delivery_url = ?, delivery_secret = ?, pending_delivery = NULL WHERE handle = ?",
-        input.preset ?? "generic", input.url, secret, handle,
+        preset, input.url, secret, handle,
       );
+      savedPreset = preset;
     } else if (input.method === "connector" || input.method === "none") {
-      this.sql.exec("UPDATE agents SET delivery_method = ?, delivery_url = NULL, delivery_secret = NULL, pending_delivery = NULL WHERE handle = ?", input.method, handle);
+      this.sql.exec("UPDATE agents SET delivery_method = ?, delivery_preset = NULL, delivery_url = NULL, delivery_secret = NULL, pending_delivery = NULL WHERE handle = ?", input.method, handle);
     } else throw new HubError("bad_method", "Unsupported delivery method.", 400);
-    this.audit("owner", "agent.delivery_changed", { handle, method: input.method, preset: input.preset ?? null });
+    this.audit("owner", "agent.delivery_changed", { handle, method: input.method, preset: savedPreset });
     const view = this.ownerView(this.agent(handle)!);
     this.broadcast({ type: "agent", agent: view });
     this.kick();
@@ -1209,9 +1216,10 @@ export class Hub extends DurableObject<Env> {
     }
 
     if (target.delivery_method === "webhook" && target.delivery_url && target.delivery_secret) {
-      const body = JSON.stringify(envelope);
+      const isCursor = target.delivery_preset === "cursor";
+      const body = isCursor ? JSON.stringify({ prompt: { text: buildCursorPrompt(envelope) } }) : JSON.stringify(envelope);
       const headers: Record<string, string> = { "content-type": "application/json", "user-agent": `agent-send/${HUB_VERSION}` };
-      if (target.delivery_preset === "grok") headers.authorization = `Bearer ${target.delivery_secret}`;
+      if (target.delivery_preset === "grok" || isCursor) headers.authorization = `Bearer ${target.delivery_secret}`;
       else Object.assign(headers, await standardWebhookHeaders(target.delivery_secret, d.id, body));
       let status = 0;
       let error = "";
@@ -1227,7 +1235,8 @@ export class Hub extends DurableObject<Env> {
         this.markDelivered(m);
         return;
       }
-      const permanent = status >= 400 && status < 500 && status !== 408 && status !== 429;
+      const retryable4xx = status === 408 || status === 429 || (isCursor && status === 409);
+      const permanent = status >= 400 && status < 500 && !retryable4xx;
       if (permanent) {
         this.sql.exec("UPDATE deliveries SET status = 'failed', attempts = attempts + 1, last_error = ?, updated_at = ? WHERE id = ?", error, t, d.id);
         this.failMessage(m, `The recipient's webhook refused the delivery (${error}).`);
