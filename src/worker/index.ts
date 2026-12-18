@@ -43,9 +43,12 @@ function provider(origin: string): OAuthProvider<Env> {
     scopesSupported: ["agent-send", "offline_access"],
     resourceMetadata: { resource: `${origin}/mcp`, authorization_servers: [origin], resource_name: "agent-send" } as never,
     clientIdMetadataDocumentEnabled: true,
-    accessTokenTTL: 3600,
+    // 30-day access tokens prevent hourly refresh-token rotations (which can
+    // sever Windows NTFS hardlinks in Orca); the 90-day idle TTL matches
+    // refreshTokenTTL so a refresh never hits a shorter idle expiry.
+    accessTokenTTL: 30 * 24 * 3600,
     refreshTokenTTL: 90 * 24 * 3600,
-    refreshTokenIdleTTL: 30 * 24 * 3600,
+    refreshTokenIdleTTL: 90 * 24 * 3600,
     clientRegistrationTTL: 24 * 3600,
     // Agents that can't do OAuth (scripts, Claude Code with a header) may use their hub token.
     resolveExternalToken: async ({ token, env }) => {
