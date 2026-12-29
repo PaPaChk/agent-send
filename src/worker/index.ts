@@ -3,9 +3,10 @@
 // WebSockets). The provider is built per origin, so the hub works on its
 // workers.dev URL and any custom domain without configuration.
 
-import { OAuthProvider } from "@cloudflare/workers-oauth-provider";
+import { GrantType, OAuthError, OAuthProvider } from "@cloudflare/workers-oauth-provider";
 import { buildApp, hubStub } from "./app";
 import { mcpHandler, type McpCallContext } from "./mcp";
+import { keepApprovedClient, oauthStorage } from "./oauth";
 import type { Principal } from "./types";
 import { sha256 } from "./util";
 
@@ -43,12 +44,19 @@ function provider(origin: string): OAuthProvider<Env> {
     scopesSupported: ["agent-send", "offline_access"],
     resourceMetadata: { resource: `${origin}/mcp`, authorization_servers: [origin], resource_name: "agent-send" } as never,
     clientIdMetadataDocumentEnabled: true,
-    // 1-year access tokens (library requires an integer >= 60s) paired with
-    // non-expiring refresh tokens and DCR client registrations so approved
-    // agents stay connected until explicitly revoked from the dashboard.
-    accessTokenTTL: 365 * 24 * 3600,
+    // Explicit undefined overrides the provider defaults for approved connections.
+    accessTokenTTL: 30 * 24 * 3600,
     refreshTokenTTL: undefined,
     clientRegistrationTTL: undefined,
+    tokenExchangeCallback: async ({ env, props, clientId, grantType }) => {
+      if (typeof props?.grantId !== "string" || !(await hubStub(env).isGrantActive(props.grantId))) {
+        throw new OAuthError("invalid_grant", { description: "This connection was revoked." });
+      }
+      if (grantType !== GrantType.AUTHORIZATION_CODE && grantType !== GrantType.REFRESH_TOKEN) return;
+      if (!(await keepApprovedClient(env.OAUTH_KV, clientId))) {
+        throw new OAuthError("invalid_client", { description: "The client registration has expired." });
+      }
+    },
     // Agents that can't do OAuth (scripts, Claude Code with a header) may use their hub token.
     resolveExternalToken: async ({ token, env }) => {
       if (!token.startsWith("ast_")) return null;
@@ -62,6 +70,10 @@ function provider(origin: string): OAuthProvider<Env> {
 }
 
 export default {
+  async scheduled(_event: ScheduledController, env: Env): Promise<void> {
+    await hubStub(env).migrateOAuthGrants();
+  },
+
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     const length = Number(request.headers.get("content-length") ?? "0");
@@ -71,6 +83,7 @@ export default {
       const ip = request.headers.get("cf-connecting-ip") ?? "local";
       const { success } = await env.RL_PUBLIC.limit({ key: `${url.pathname}:${ip}` });
       if (!success) return Response.json({ error: "rate_limited" }, { status: 429 });
+      env = { ...env, OAUTH_KV: oauthStorage(env.OAUTH_KV, url.pathname) };
     }
     const response = await provider(url.origin).fetch(request, env, ctx);
     if (response.status === 101) return response;

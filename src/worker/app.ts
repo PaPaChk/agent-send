@@ -22,6 +22,18 @@ export function hubStub(env: Env): DurableObjectStub<Hub> {
   return ns.get(ns.idFromName("hub"));
 }
 
+async function revokeOAuthGrants(oauth: OAuthHelpers, grantId: string | null) {
+  if (!grantId) return;
+  let cursor: string | undefined;
+  do {
+    const page = await oauth.listUserGrants("owner", { cursor });
+    for (const grant of page.items) {
+      if (grant.metadata?.grantId === grantId) await oauth.revokeGrant(grant.id, "owner");
+    }
+    cursor = page.cursor;
+  } while (cursor);
+}
+
 function errorResponse(e: unknown): Response {
   const { code, status, message } = describeError(e);
   if (code === "internal") console.error("hub error", e);
@@ -183,14 +195,17 @@ export function buildApp() {
     const body = await c.req.json();
     return guard(() => hubStub(c.env).setDelivery(sess(c).token, c.req.param("handle"), body));
   });
-  app.post("/api/owner/agents/:handle/revoke", (c) => guard(() => hubStub(c.env).revokeAgent(sess(c).token, c.req.param("handle"))));
+  app.post("/api/owner/agents/:handle/revoke", (c) =>
+    guard(async () => {
+      const result = await hubStub(c.env).revokeAgent(sess(c).token, c.req.param("handle"));
+      await revokeOAuthGrants(c.env.OAUTH_PROVIDER, result.revokeGrantId);
+      return { ok: true };
+    }),
+  );
   app.delete("/api/owner/agents/:handle", (c) =>
     guard(async () => {
       const result = await hubStub(c.env).deleteAgent(sess(c).token, c.req.param("handle"));
-      if (result.revokeGrantId) {
-        const grants = await c.env.OAUTH_PROVIDER.listUserGrants("owner");
-        for (const g of grants.items) if (g.metadata?.grantId === result.revokeGrantId) await c.env.OAUTH_PROVIDER.revokeGrant(g.id, "owner");
-      }
+      await revokeOAuthGrants(c.env.OAUTH_PROVIDER, result.revokeGrantId);
       return { ok: true, deleted_messages: result.deleted_messages };
     }),
   );
@@ -254,9 +269,7 @@ export function buildApp() {
     guard(async () => {
       const id = c.req.param("id");
       const result = await hubStub(c.env).revokeGrant(sess(c).token, id);
-      // Also revoke the OAuth tokens so the client must sign in again.
-      const grants = await c.env.OAUTH_PROVIDER.listUserGrants("owner");
-      for (const g of grants.items) if (g.metadata?.grantId === id) await c.env.OAUTH_PROVIDER.revokeGrant(g.id, "owner");
+      await revokeOAuthGrants(c.env.OAUTH_PROVIDER, id);
       return result;
     }),
   );

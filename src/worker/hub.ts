@@ -13,6 +13,7 @@ import {
   type RegistrationResponseJSON,
 } from "@simplewebauthn/server";
 import { buildCursorPrompt, buildEnvelope, newAgentToken, newInviteCode, standardWebhookHeaders } from "./envelope";
+import { migrateGrantPage } from "./oauth";
 import { DEFAULT_SETTINGS, MAX_MESSAGE_BYTES, MIGRATIONS, type Settings } from "./schema";
 import type {
   AgentRow,
@@ -565,6 +566,24 @@ export class Hub extends DurableObject<Env> {
     return grants.map((g) => ({ ...g, agents: this.all<{ handle: string }>("SELECT handle FROM agents WHERE grant_id = ?", g.id).map((a) => a.handle) }));
   }
 
+  // Refreshes can reach the provider before KV revocation has propagated.
+  // Older releases also left a single-agent grant active after revoking its agent.
+  isGrantActive(id: string): boolean {
+    return !!this.one(
+      `SELECT 1 FROM grants g WHERE g.id = ? AND g.status = 'active'
+       AND (g.mode = 'multi' OR EXISTS (SELECT 1 FROM agents a WHERE a.grant_id = g.id AND a.status != 'revoked'))`,
+      id,
+    );
+  }
+
+  async migrateOAuthGrants() {
+    const key = "oauth_grant_migration_v1";
+    const cursor = this.meta(key);
+    if (cursor === "done") return;
+    const next = await migrateGrantPage(this.env.OAUTH_KV, cursor ?? undefined, (id) => this.isGrantActive(id));
+    this.setMeta(key, next ?? "done");
+  }
+
   async revokeGrant(sessionToken: string, grantId: string) {
     await this.requireStepUp(sessionToken);
     this.sql.exec("UPDATE grants SET status = 'revoked' WHERE id = ?", grantId);
@@ -628,15 +647,24 @@ export class Hub extends DurableObject<Env> {
     return view;
   }
 
+  private revokeSingleGrant(agent: AgentRow): string | null {
+    if (!agent.grant_id) return null;
+    const grant = this.one<{ mode: string }>("SELECT mode FROM grants WHERE id = ?", agent.grant_id);
+    if (grant?.mode !== "single") return null;
+    this.sql.exec("UPDATE grants SET status = 'revoked' WHERE id = ?", agent.grant_id);
+    return agent.grant_id;
+  }
+
   async revokeAgent(sessionToken: string, handle: string) {
     await this.requireStepUp(sessionToken);
     const a = this.agent(handle);
     if (!a || a.runtime === "owner") throw new HubError("not_found", "Unknown agent.", 404);
     await this.revokeCredentials(handle);
     this.sql.exec("UPDATE agents SET status = 'revoked', delivery_secret = NULL WHERE handle = ?", handle);
+    const revokeGrantId = this.revokeSingleGrant(a);
     this.audit("owner", "agent.revoked", { handle });
     this.broadcast({ type: "agent", agent: this.ownerView(this.agent(handle)!) });
-    return { ok: true };
+    return { ok: true, revokeGrantId };
   }
 
   async deleteAgent(sessionToken: string, handle: string) {
@@ -646,14 +674,7 @@ export class Hub extends DurableObject<Env> {
     if (a.status !== "revoked") throw new HubError("not_revoked", "Revoke the agent before deleting it.", 400);
     await this.revokeCredentials(handle);
     this.sql.exec("DELETE FROM credentials WHERE handle = ?", handle);
-    let revokeGrantId: string | null = null;
-    if (a.grant_id) {
-      const grant = this.one<{ mode: string; status: string }>("SELECT mode, status FROM grants WHERE id = ?", a.grant_id);
-      if (grant && grant.mode === "single") {
-        if (grant.status !== "revoked") this.sql.exec("UPDATE grants SET status = 'revoked' WHERE id = ?", a.grant_id);
-        revokeGrantId = a.grant_id;
-      }
-    }
+    const revokeGrantId = this.revokeSingleGrant(a);
     const msgs = this.all<MessageRow>("SELECT * FROM messages WHERE from_handle = ? OR to_handle = ?", handle, handle);
     for (const m of msgs) {
       if (m.kind === "request") {
