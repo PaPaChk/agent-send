@@ -89,6 +89,12 @@ git pull https://github.com/iamomiid/agent-send main && git push
 
 Data lives in the Durable Object and survives updates. Migrations run automatically.
 
+### OAuth connections
+
+New client registrations expire after 24 hours unless the owner approves the connection and the client exchanges its code. Access tokens last up to 30 days. Approved registrations and refresh grants stay valid until revoked. Revoking one member of a shared connection leaves the other members connected.
+
+On upgrade, active clients migrate when they refresh. A Cloudflare Cron Trigger also checks up to 16 grants every 10 minutes so idle connections can migrate before their old deadlines. Once the scan finishes, subsequent runs skip it. If a registration or grant expired before migration, reconnect that client.
+
 ## Development
 
 ```sh
